@@ -204,4 +204,6 @@ API Server 常位于 Nginx/Envoy 之后：设置 `--root-path`、信任的 `X-Re
 4. **日志/追踪/指标**贯穿请求，支持按端点屏蔽与 OpenTelemetry；
 5. **部署形态**从单机到 DP/Ray/多前端/PD 分离均可通过参数组合实现，API 进程与 EngineCore 进程始终解耦。
 
-至此 API Server 系列五篇完成，从启动架构、请求流水线、OpenAI 接口、批处理/扩展到配置部署，覆盖了 `vllm/entrypoints/` 与 `vllm/v1/engine/` 中 API 相关的全部主线。
+至此 API Server 系列六篇完成，从启动架构、请求流水线、OpenAI 接口、批处理/扩展到配置部署，再到决策接口（`/v1/systemone` 与 `/v1/decisions`），覆盖了 `vllm/entrypoints/` 与 `vllm/v1/engine/` 中 API 相关的全部主线。
+
+下一篇：[API Server 之六：决策接口（/v1/systemone 与 /v1/decisions）](./api-server-06-决策接口.md) —— 介绍结构化决策 API 的双入口、策略注册表、标签读取机制与 MOMA 27B 的 DecisionPointerStrategy 补丁。

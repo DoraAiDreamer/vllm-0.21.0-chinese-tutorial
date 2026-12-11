@@ -42,6 +42,7 @@
 3. [之三：OpenAI 接口实现](./serving/api-server-03-openai-接口.md)
 4. [之四：批处理与扩展服务](./serving/api-server-04-批处理与扩展.md)
 5. [之五：配置与部署](./serving/api-server-05-配置与部署.md)
+6. [之六：决策接口（/v1/systemone 与 /v1/decisions）](./serving/api-server-06-决策接口.md)
 
 ## 可观测性（observability/）
 
