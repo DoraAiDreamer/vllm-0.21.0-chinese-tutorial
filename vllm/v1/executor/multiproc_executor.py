@@ -100,6 +100,13 @@ class FutureWrapper(Future):
 
 
 class MultiprocExecutor(Executor):
+    """单机多进程执行器，每个 rank 对应一个 Worker 子进程。
+
+    EngineCore 通过共享内存消息队列广播 RPC/SchedulerOutput，Worker
+    执行后由 output rank 汇总结果；支持 TP、PP、PCP、async scheduling、
+    KV connector 输出聚合和 Worker 故障监控。
+    """
+
     supports_pp: bool = True
 
     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
@@ -107,6 +114,7 @@ class MultiprocExecutor(Executor):
         super().__init__(vllm_config)
 
     def _init_executor(self) -> None:
+        """创建本机 Worker 进程、RPC 消息队列并等待 Worker 就绪。"""
         # Call self.shutdown at exit to clean up
         # and ensure workers will be terminated.
         self._finalizer = weakref.finalize(self, self.shutdown)
@@ -306,6 +314,7 @@ class MultiprocExecutor(Executor):
     def execute_model(  # type: ignore[override]
         self, scheduler_output: SchedulerOutput, non_block: bool = False
     ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]:
+        """广播模型执行任务，只从 output rank/聚合器获取最终输出。"""
         return self.collective_rpc(
             "execute_model",
             args=(scheduler_output,),
@@ -347,7 +356,12 @@ class MultiprocExecutor(Executor):
         kv_output_aggregator: KVOutputAggregator | None = None,
     ) -> Any:
         """Returns single result if unique_reply_rank and/or kv_output_aggregator
-        is provided, otherwise list."""
+        is provided, otherwise list.
+
+        通过 rpc_broadcast_mq 将方法、参数和 output_rank 广播给 Worker；
+        unique_reply_rank 用于只接收指定 rank 的结果，KV connector 场景
+        则使用 kv_output_aggregator 合并多个 Worker 的输出。
+        """
         assert self.rpc_broadcast_mq is not None, (
             "collective_rpc should not be called on follower node"
         )
@@ -473,6 +487,7 @@ class MultiprocExecutor(Executor):
 
     @cached_property
     def max_concurrent_batches(self) -> int:
+        """返回 batch queue 深度：PP 时为 PP size，async scheduling 时为 2。"""
         # PP requires PP-size concurrent batches to fill the pipeline.
         pp_size = self.parallel_config.pipeline_parallel_size
         return 2 if pp_size <= 1 and self.scheduler_config.async_scheduling else pp_size

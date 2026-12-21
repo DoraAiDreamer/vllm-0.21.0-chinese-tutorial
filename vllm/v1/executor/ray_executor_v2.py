@@ -210,6 +210,9 @@ class RayExecutorV2(MultiprocExecutor):
 
     Async scheduling is enabled, inherited from MultiprocExecutor.
     This is cricitcal for RayExecutorV2 to be performant.
+
+    与 RayDistributedExecutor 的主要区别是控制面复用 MultiprocExecutor
+    的 MessageQueue/RPC 实现，而 Worker 进程本身由 Ray Actor 管理。
     """
 
     uses_ray: bool = True

@@ -68,7 +68,18 @@ class InputStreamError(Exception):
 
 
 class AsyncLLM(EngineClient):
-    """An asynchronous wrapper for the vLLM engine."""
+    """vLLM V1 引擎的异步客户端，也是 API Server 使用的主要 EngineClient 实现。
+
+    它本身不执行模型前向计算，而是运行在前端/API 进程中，负责：
+    1. 通过 InputProcessor 将 PromptType/EngineInput 转成 EngineCoreRequest；
+    2. 通过 EngineCoreClient 把请求发送给通常位于独立进程的 EngineCore；
+    3. 后台 output_handler 接收 EngineCoreOutputs，经 OutputProcessor
+       反分词、整理增量输出和完成状态，再推入每个请求自己的输出队列；
+    4. generate()/encode() 从队列读取结果并以 AsyncGenerator 提供给上层。
+
+    请求取消、abort、LoRA、缓存管理、休眠唤醒、性能剖析和权重更新等
+    管理操作也由该类转发给 EngineCore。
+    """
 
     def __init__(
         self,
@@ -103,6 +114,10 @@ class AsyncLLM(EngineClient):
 
         Returns:
             None
+
+        初始化前端渲染/输入处理、输出处理、EngineCore 进程客户端、指标和
+        后台输出任务。若当前已处于 asyncio 事件循环，会立即启动
+        output_handler；否则在首次 add_request() 时启动。
         """
         # Ensure we can serialize custom transformer configs
         maybe_register_config_serialize_by_value()
@@ -213,6 +228,7 @@ class AsyncLLM(EngineClient):
         client_count: int = 1,
         client_index: int = 0,
     ) -> "AsyncLLM":
+        """根据已构造的 VllmConfig 创建 AsyncLLM，并自动选择 Executor 实现。"""
         # Create the LLMEngine.
         return cls(
             vllm_config=vllm_config,
@@ -236,7 +252,10 @@ class AsyncLLM(EngineClient):
         usage_context: UsageContext = UsageContext.ENGINE_CONTEXT,
         stat_loggers: list[StatLoggerFactory] | None = None,
     ) -> "AsyncLLM":
-        """Create an AsyncLLM from the EngineArgs."""
+        """Create an AsyncLLM from the EngineArgs.
+
+        将命令行/程序化引擎参数转换为 VllmConfig，再创建异步客户端。
+        """
 
         # Create the engine configs.
         vllm_config = engine_args.create_engine_config(usage_context)
@@ -257,7 +276,10 @@ class AsyncLLM(EngineClient):
         self.shutdown()
 
     def shutdown(self, timeout: float | None = None) -> None:
-        """Shutdown, cleaning up the background proc and IPC."""
+        """Shutdown, cleaning up the background proc and IPC.
+
+        关闭 EngineCore 及 IPC 资源、renderer 和后台 output_handler。
+        """
         shutdown_prometheus()
 
         if renderer := getattr(self, "renderer", None):
@@ -271,6 +293,7 @@ class AsyncLLM(EngineClient):
             cancel_task_threadsafe(handler)
 
     async def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
+        """获取并缓存 EngineCore 报告的任务类型，供输入处理和 API 路由装配使用。"""
         if not hasattr(self, "_supported_tasks"):
             # Cache the result
             self._supported_tasks = await self.engine_core.get_supported_tasks_async()
@@ -295,7 +318,13 @@ class AsyncLLM(EngineClient):
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
     ) -> RequestOutputCollector:
-        """Add new request to the AsyncLLM."""
+        """处理并提交一个请求，返回该请求专属的输出收集器。
+
+        这是 generate()/encode() 的共同入口：校验引擎状态和参数，将 prompt
+        转换为 EngineCoreRequest，创建 RequestOutputCollector，并向
+        OutputProcessor 与 EngineCore 注册请求。SamplingParams.n > 1 时会
+        拆成多个子请求，由 ParentRequest 聚合为同一个输出队列。
+        """
 
         if self.errored:
             raise EngineDeadError()
@@ -405,6 +434,11 @@ class AsyncLLM(EngineClient):
         index: int,
         queue: RequestOutputCollector,
     ):
+        """将单个 EngineCoreRequest 同时注册到前端输出处理器和后端 EngineCore。
+
+        必须先注册 OutputProcessor，再发送给 EngineCore，避免很快返回的
+        引擎输出找不到对应的请求状态和输出队列。
+        """
         # Add the request to OutputProcessor (this process).
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
 
@@ -426,6 +460,12 @@ class AsyncLLM(EngineClient):
         priority: int = 0,
         data_parallel_rank: int | None = None,
     ) -> RequestOutputCollector:
+        """处理输入本身也是异步流的多轮/可恢复生成会话。
+
+        后台任务逐块消费 StreamingInput，将每个输入块转换为可恢复请求并提交；
+        输入流正常结束后再发送一个特殊的 final_req 作为结束信号。输入流自身
+        的异常通过 InputStreamError 传到输出队列，避免被误包装成引擎异常。
+        """
         self._validate_streaming_input_sampling_params(sampling_params)
 
         inputs = dict(
@@ -552,6 +592,11 @@ class AsyncLLM(EngineClient):
 
         The caller of generate() iterates the returned AsyncGenerator,
         returning the RequestOutput back to the caller.
+
+        这是 Chat/Completion 等生成接口调用引擎的主入口。add_request() 完成
+        输入处理和提交后，本方法不断读取该请求的输出队列并 yield；调用方
+        提前关闭生成器或客户端断连时，会 abort 对应请求，避免继续占用
+        引擎调度与 KV Cache 资源。
         """
 
         q: RequestOutputCollector | None = None
@@ -635,7 +680,13 @@ class AsyncLLM(EngineClient):
                 q.close()
 
     def _run_output_handler(self):
-        """Background loop: pulls from EngineCore and pushes to AsyncStreams."""
+        """Background loop: pulls from EngineCore and pushes to AsyncStreams.
+
+        启动唯一的后台输出处理任务（已启动则直接返回）。该任务持续从
+        EngineCore 拉取批量输出，经 OutputProcessor 转换并分发到各请求
+        队列；generate()/encode() 再从各自队列读取。这里采用分块处理并在
+        块间让出事件循环，避免大批输出长时间阻塞 API Server。
+        """
 
         if self.output_handler is not None:
             return
@@ -709,7 +760,11 @@ class AsyncLLM(EngineClient):
     async def abort(
         self, request_id: str | Iterable[str], internal: bool = False
     ) -> None:
-        """Abort RequestId in OutputProcessor and EngineCore."""
+        """Abort RequestId in OutputProcessor and EngineCore.
+
+        同时清理前端输出状态并通知 EngineCore 中止请求；internal 用于区分
+        引擎内部清理和外部主动取消。支持一次传入多个 request_id。
+        """
 
         request_ids = (
             (request_id,) if isinstance(request_id, str) else as_list(request_id)
@@ -821,6 +876,10 @@ class AsyncLLM(EngineClient):
 
         The caller of generate() iterates the returned AsyncGenerator,
         returning the RequestOutput back to the caller.
+
+        Embedding、分类等 pooling 请求的异步入口。流程与 generate() 相同，
+        但使用 PoolingParams，并从输出队列读取 PoolingRequestOutput；
+        调用取消或发生异常时同样会中止引擎请求并关闭队列。
         """
 
         q: RequestOutputCollector | None = None

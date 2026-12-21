@@ -412,30 +412,52 @@ class EngineCore:
 
         Returns tuple of outputs and a flag indicating whether the model
         was executed.
+
+        推进整个引擎的一个调度步：调度当前批次、执行模型/采样、更新请求状态，
+        并生成按 client_index 分组的 EngineCoreOutputs。它处理的是引擎中的
+        全部请求，而不是单个 HTTP 请求；一次可能推进 decode、prefill chunk
+        或投机解码 token。
         """
 
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
+        # 既包括未完成请求，也包括已结束但尚未从运行批次清理的请求。
         if not self.scheduler.has_requests():
             return {}, False
+
+        # 1. 调度本步：决定哪些请求参与、各自处理多少 token，以及 KV Cache
+        #    分配、抢占、多模态和投机解码等信息，形成 SchedulerOutput。
         scheduler_output = self.scheduler.schedule()
+
+        # 2. 非阻塞提交模型执行，先取得 Future，让 CPU 准备工作与 GPU 执行重叠。
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
+
+        # 3. 模型执行期间准备结构化输出的 grammar bitmask；没有此类请求时为 None。
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
             self.log_error_detail(scheduler_output),
             self.log_iteration_details(scheduler_output),
         ):
+            # 4. 等待前向/执行结果；模型执行异常会在这里通过 Future 抛出。
             model_output = future.result()
             if model_output is None:
+                # execute_model 只完成前向时，在此应用采样参数和 grammar 约束，
+                # 单独完成 token 采样；否则 model_output 已包含最终采样结果。
                 model_output = self.model_executor.sample_tokens(grammar_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
+        # 5. 先处理模型执行期间收到的 abort，再更新输出，避免继续推进已取消请求。
         self._process_aborts_queue()
+
+        # 6. 写回新 token、更新 computed tokens 和请求完成状态，释放结束请求的
+        #    KV Cache，并组装发送给各客户端的 EngineCoreOutputs。
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
 
+        # 第二个返回值表示本步是否调度了实际 token（通常等价于是否执行了有效
+        # 模型批次）；为 False 时仍可能有等待远端 KV、清理状态等工作要做。
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
     def post_step(self, model_executed: bool) -> None:

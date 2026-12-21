@@ -62,12 +62,18 @@ class RayWorkerMetaData:
 
 
 class RayDistributedExecutor(Executor):
-    """Ray-based distributed executor"""
+    """Ray-based distributed executor
+
+    通过 Ray placement group 创建和管理跨节点 Worker Actor，并利用 Ray
+    compiled DAG/分布式通信执行模型。适合多节点 TP/PP 或 Ray 集群部署；
+    collective_rpc 和 execute_model 会协调所有 Worker。
+    """
 
     uses_ray: bool = True
     supports_pp: bool = True
 
     def _init_executor(self) -> None:
+        """初始化 Ray 集群连接、placement group 和并行 Worker Actor。"""
         self.forward_dag: ray.dag.CompiledDAG | None = None
 
         # For TPU or XPU, avoid compiling NVIDIA's NCCL
@@ -409,6 +415,12 @@ class RayDistributedExecutor(Executor):
         scheduler_output: SchedulerOutput,
         non_block: bool = False,
     ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]:
+        """保存待执行的 SchedulerOutput；需要采样时延迟到 sample_tokens()。
+
+        对不使用 sampler 或本步没有实际 token 的请求，可直接执行 DAG。
+        否则先返回 None，由 EngineCore 随后调用 sample_tokens() 完成
+        模型前向和采样。
+        """
         if self.scheduler_output is not None:
             raise RuntimeError(
                 "State error: sample_tokens() must be called "

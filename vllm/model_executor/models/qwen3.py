@@ -57,6 +57,12 @@ logger = init_logger(__name__)
 
 
 class Qwen3Attention(nn.Module):
+    """Qwen3 自注意力层：QKV 投影、Q/K RMSNorm、RoPE、Attention 和输出投影。
+
+    支持 GQA/MQA 与张量并行：KV head 数可按 TP rank 切分或复制；
+    Attention 模块内部负责读取/写入 paged KV Cache。
+    """
+
     def __init__(
         self,
         hidden_size: int,
@@ -147,22 +153,31 @@ class Qwen3Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        # 1. 融合 QKV 投影，并按当前 TP rank 的 q/kv 维度切分。
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        # Add qk-norm
+        # 2. Qwen3 在 RoPE 之前对每个 head 的 Q、K 分别做 RMSNorm。
         q_by_head = q.view(*q.shape[:-1], q.shape[-1] // self.head_dim, self.head_dim)
         q_by_head = self.q_norm(q_by_head)
         q = q_by_head.view(q.shape)
         k_by_head = k.view(*k.shape[:-1], k.shape[-1] // self.head_dim, self.head_dim)
         k_by_head = self.k_norm(k_by_head)
         k = k_by_head.view(k.shape)
+        # 3. 根据 token 位置应用旋转位置编码；attn 内部完成 KV Cache 读写。
         q, k = self.rotary_emb(positions, q, k)
         attn_output = self.attn(q, k, v)
+        # 4. 合并各 attention head 并通过输出投影回到 hidden_size。
         output, _ = self.o_proj(attn_output)
         return output
 
 
 class Qwen3DecoderLayer(nn.Module):
+    """一个 Qwen3 decoder layer：Pre-Norm 自注意力 + Pre-Norm MLP。
+
+    residual 由 RMSNorm 与后续模块共同维护，可在支持融合的实现中减少
+    独立 residual add/norm kernel。
+    """
+
     def __init__(
         self,
         config: Qwen3Config,
@@ -219,6 +234,7 @@ class Qwen3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # 第一层或 PP 首段可传入 residual=None；后续层复用上一层 residual。
         # Self Attention
         if residual is None:
             residual = hidden_states
@@ -252,6 +268,12 @@ ALL_DECODER_LAYER_TYPES = {
     }
 )
 class Qwen3Model(Qwen2Model):
+    """Qwen3 主干网络：复用 Qwen2Model 的 embedding、层堆叠和归一化流程。
+
+    区别是通过 decoder_layer_type 指定 Qwen3DecoderLayer。forward() 也
+    继承自 Qwen2Model；流水线并行时可接收/返回 IntermediateTensors。
+    """
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(
             vllm_config=vllm_config, prefix=prefix, decoder_layer_type=Qwen3DecoderLayer
@@ -261,6 +283,13 @@ class Qwen3Model(Qwen2Model):
 class Qwen3ForCausalLM(
     nn.Module, SupportsLoRA, SupportsPP, SupportsEagle, SupportsEagle3
 ):
+    """Qwen3 CausalLM 顶层模型，也是 ModelRunner 中 self.model 的实际类型之一。
+
+    由 Qwen3Model 主干、lm_head 和 logits_processor 组成：forward() 输出
+    hidden states（或 PP 中间张量），compute_logits() 再将最后一个 PP stage
+    的 hidden states 映射为词表 logits。支持 LoRA、PP 和 EAGLE 投机解码。
+    """
+
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
@@ -292,6 +321,7 @@ class Qwen3ForCausalLM(
         )
 
         if get_pp_group().is_last_rank:
+            # 只有最后一个 PP stage 需要 lm_head；其余 stage 用占位层。
             if config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
             else:
@@ -320,6 +350,12 @@ class Qwen3ForCausalLM(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        """执行 Qwen3 主干前向。
+
+        input_ids 与 inputs_embeds 通常二选一；非首个 PP stage 通过
+        intermediate_tensors 接收上一 stage 的 hidden states。返回的
+        hidden states 随后由 ModelRunner 选取 logits_indices 对应位置。
+        """
         hidden_states = self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds
         )
@@ -329,10 +365,12 @@ class Qwen3ForCausalLM(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
+        """将待采样位置的 hidden states 经 lm_head 转为词表 logits。"""
         logits = self.logits_processor(self.lm_head, hidden_states)
         return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """加载 HuggingFace/Qwen3 权重；tie embeddings 时跳过 lm_head 权重。"""
         loader = AutoWeightsLoader(
             self,
             skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None),

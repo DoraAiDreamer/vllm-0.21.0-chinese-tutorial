@@ -67,14 +67,21 @@ EngineIdentity = bytes
 
 
 class EngineCoreClient(ABC):
-    """
-    EngineCoreClient: subclasses handle different methods for pushing
-        and pulling from the EngineCore for asyncio / multiprocessing.
+    """EngineCore 客户端抽象：负责向 EngineCore 发送请求并接收引擎输出。
+
+    上层 AsyncLLM/LLMEngine 不直接操作调度器和 Worker，而是通过本接口完成
+    请求添加、abort、输出拉取、LoRA/缓存/休眠等管理操作。接口同时提供
+    同步版本（get_output/add_request/...）和 asyncio 版本
+    （get_output_async/add_request_async/...），分别对应离线 LLM 与
+    AsyncLLM/API Server。
 
     Subclasses:
-    * InprocClient: In process EngineCore (for V0-style LLMEngine use)
-    * SyncMPClient: ZMQ + background proc EngineCore (for LLM)
-    * AsyncMPClient: ZMQ + background proc EngineCore w/ asyncio (for AsyncLLM)
+    * InprocClient: EngineCore 与调用方同进程，直接调用其 step 方法
+      （主要供 V0 风格 LLMEngine/调试路径使用）。
+    * SyncMPClient: ZMQ + 独立 EngineCore 进程，同步阻塞接口（供 LLM）。
+    * AsyncMPClient: ZMQ + 独立 EngineCore 进程，asyncio 接口（供 AsyncLLM）。
+    * DPAsyncMPClient / DPLBAsyncMPClient: 多 DP EngineCore 的异步客户端，
+      分别面向外部负载均衡和客户端内部负载均衡。
     """
 
     @staticmethod
@@ -85,6 +92,7 @@ class EngineCoreClient(ABC):
         executor_class: type[Executor],
         log_stats: bool,
     ) -> "EngineCoreClient":
+        """按是否多进程、是否 asyncio 选择 Inproc/SyncMP/AsyncMP 实现。"""
         # TODO: support this for debugging purposes.
         if asyncio_mode and not multiprocess_mode:
             raise NotImplementedError(
@@ -112,6 +120,12 @@ class EngineCoreClient(ABC):
         client_count: int = 1,
         client_index: int = 0,
     ) -> "AsyncMPClient":
+        """创建 AsyncLLM 使用的多进程客户端。
+
+        DP size=1 时使用 AsyncMPClient；DP size>1 时根据是否由外部
+        load balancer 分配请求，选择 DPAsyncMPClient 或 DPLBAsyncMPClient。
+        client_count/client_index 标识同一前端的多个 API Server 实例。
+        """
         parallel_config = vllm_config.parallel_config
         client_args = (
             vllm_config,
@@ -130,15 +144,22 @@ class EngineCoreClient(ABC):
         return AsyncMPClient(*client_args)
 
     @abstractmethod
-    def shutdown(self, timeout: float | None = None) -> None: ...
+    def shutdown(self, timeout: float | None = None) -> None:
+        """关闭客户端、EngineCore 进程及相关 IPC 资源。"""
+        ...
+
+    # ---- 同步接口：主要供离线 LLM/LLMEngine 使用 ----
 
     def get_output(self) -> EngineCoreOutputs:
+        """阻塞等待并取回一批 EngineCore 输出。"""
         raise NotImplementedError
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
+        """查询 EngineCore/模型支持的任务类型。"""
         raise NotImplementedError
 
     def add_request(self, request: EngineCoreRequest) -> None:
+        """向 EngineCore 提交一个已完成输入处理的请求。"""
         raise NotImplementedError
 
     def profile(self, is_start: bool = True, profile_prefix: str | None = None) -> None:
@@ -171,6 +192,7 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     def abort_requests(self, request_ids: list[str]) -> None:
+        """请求 EngineCore 中止指定的一个或多个请求。"""
         raise NotImplementedError
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
@@ -201,19 +223,28 @@ class EngineCoreClient(ABC):
 
     def dp_engines_running(self) -> bool:
         """Returns True if data parallel engines are collectively in a
-        running state."""
+        running state.
+
+        DP 场景下查询引擎组是否仍有正在处理的 wave；非 DP 实现可返回固定值。
+        """
         raise NotImplementedError
 
     async def scale_elastic_ep(self, new_data_parallel_size: int) -> None:
+        """弹性调整 EP/DP 引擎数量；默认实现表示不支持。"""
         raise NotImplementedError
 
+    # ---- asyncio 接口：主要供 AsyncLLM/API Server 使用 ----
+
     async def get_output_async(self) -> EngineCoreOutputs:
+        """异步等待并取回一批 EngineCore 输出。"""
         raise NotImplementedError
 
     async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
+        """get_supported_tasks() 的异步版本。"""
         raise NotImplementedError
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
+        """add_request() 的异步版本，并记录调用方 client_index。"""
         raise NotImplementedError
 
     async def profile_async(
@@ -279,12 +310,22 @@ class InprocClient(EngineCoreClient):
 
         * pushes EngineCoreRequest directly into the EngineCore
         * pulls EngineCoreOutputs by stepping the EngineCore
+
+    EngineCore 与调用方处于同一进程，没有独立 EngineCore 主循环和 ZMQ
+    通信。add_request() 直接调用 EngineCore，get_output() 每调用一次就
+    主动执行一个 step，因此主要用于离线同步引擎或调试。
     """
 
     def __init__(self, *args, **kwargs):
+        # 直接持有并构造 EngineCore，而不是启动后台 EngineCoreProc。
         self.engine_core = EngineCore(*args, **kwargs)
 
     def get_output(self) -> EngineCoreOutputs:
+        """推进一个引擎 step，并返回 client 0 的输出。
+
+        这里同时承担“驱动引擎执行”和“获取输出”两个职责；没有请求时
+        step_fn() 可能返回空输出和 model_executed=False。
+        """
         outputs, model_executed = self.engine_core.step_fn()
         self.engine_core.post_step(model_executed=model_executed)
         return outputs and outputs.get(0) or EngineCoreOutputs()
@@ -293,10 +334,12 @@ class InprocClient(EngineCoreClient):
         return self.engine_core.get_supported_tasks()
 
     def add_request(self, request: EngineCoreRequest) -> None:
+        """预处理请求后直接加入同进程 EngineCore 的调度器。"""
         req, request_wave = self.engine_core.preprocess_add_request(request)
         self.engine_core.add_request(req, request_wave)
 
     def abort_requests(self, request_ids: list[str]) -> None:
+        """直接调用 EngineCore 的 abort 逻辑。"""
         if len(request_ids) > 0:
             self.engine_core.abort_requests(request_ids)
 
@@ -367,7 +410,12 @@ class InprocClient(EngineCoreClient):
 @dataclass
 class BackgroundResources:
     """Used as a finalizer for clean shutdown, avoiding
-    circular reference back to the client object."""
+    circular reference back to the client object.
+
+    集中持有 EngineCore 进程管理器、DP coordinator、ZMQ sockets 和后台
+    收发任务。通过 weakref.finalize 触发，避免客户端与后台线程/任务之间
+    形成循环引用导致无法回收；同步和异步客户端共用这套清理逻辑。
+    """
 
     ctx: zmq.Context
     # If CoreEngineProcManager, it manages local engines;
@@ -388,7 +436,11 @@ class BackgroundResources:
     engine_dead: bool = False
 
     def __call__(self):
-        """Clean up background resources."""
+        """Clean up background resources.
+
+        停止 EngineCore/coordinator，关闭 sockets，并按同步线程或 asyncio
+        任务两种模式通知后台输出循环退出。
+        """
 
         self.engine_dead = True
         if self.engine_manager is not None:
@@ -445,6 +497,7 @@ class BackgroundResources:
                     shutdown_sender.send(b"")
 
     def validate_alive(self, frames: Sequence[zmq.Frame]):
+        """检查 EngineCore 的特殊死亡消息，必要时标记并抛出 EngineDeadError。"""
         if len(frames) == 1 and (frames[0].buffer == EngineCoreProc.ENGINE_CORE_DEAD):
             self.engine_dead = True
             raise EngineDeadError()
@@ -452,6 +505,8 @@ class BackgroundResources:
 
 @dataclass
 class ElasticScalingCache:
+    """一次弹性 EP 扩缩容过程中的引擎集合与各阶段通知计数。"""
+
     existing_core_engines: list[EngineIdentity]
     num_new_core_engines: int
     pending_notifications: dict[EEPNotificationType, set[int]]
@@ -468,6 +523,14 @@ class MPClient(EngineCoreClient):
 
         * AsyncMPClient subclass for AsyncLLM usage
         * SyncMPClient subclass for LLM usage
+
+    多进程客户端公共基类，负责 ZMQ context/socket、msgpack 编解码、
+    EngineCore 进程或 Ray Actor 的启动与外部地址接入、启动握手、DP rank
+    映射、进程存活监控、pending 消息引用管理以及资源释放。
+
+    通信方向：
+        前端 -> input_socket(ROUTER) -> EngineCore：ADD/ABORT/UTILITY
+        EngineCore -> output_socket(PULL) -> 前端：输出或 utility 结果
     """
 
     def __init__(
@@ -478,6 +541,12 @@ class MPClient(EngineCoreClient):
         log_stats: bool,
         client_addresses: dict[str, str] | None = None,
     ):
+        """建立 IPC 并等待所管理的 EngineCore 完成启动握手。
+
+        client_addresses 非空时连接外部已启动的 EngineCore；否则通过
+        launch_core_engines 自动拉起本地进程/Ray Actor。构造失败时
+        finalizer 会清理已经创建的部分资源。
+        """
         self.vllm_config = vllm_config
 
         # ZMQ setup.
@@ -611,7 +680,11 @@ class MPClient(EngineCoreClient):
                 self._finalizer()
 
     def shutdown(self, timeout: float | None = None) -> None:
-        """Shutdown engine manager under timeout and clean up resources."""
+        """Shutdown engine manager under timeout and clean up resources.
+
+        先按 timeout 关闭引擎管理器，再触发 sockets、后台任务和 coordinator
+        的清理；detach finalizer 保证幂等，避免重复释放。
+        """
         if self._finalizer.detach() is not None:
             if self.resources.engine_manager is not None:
                 self.resources.engine_manager.shutdown(timeout=timeout)
@@ -624,14 +697,17 @@ class MPClient(EngineCoreClient):
         )
 
     def ensure_alive(self):
+        """发送新消息前检查引擎是否已死亡，避免继续写入失效 IPC 通道。"""
         if self.resources.engine_dead:
             raise EngineDeadError()
 
     def add_pending_message(self, tracker: zmq.MessageTracker, msg: Any):
+        """保留含零拷贝张量缓冲的请求对象，直到 ZMQ 确认发送完成。"""
         if not tracker.done:
             self.pending_messages.appendleft((tracker, msg))
 
     def free_pending_messages(self):
+        """释放已经发送完成的消息及其请求/张量引用。"""
         while self.pending_messages and self.pending_messages[-1][0].done:
             self.pending_messages.pop()
 
@@ -714,7 +790,13 @@ def _process_utility_output(
 
 
 class SyncMPClient(MPClient):
-    """Synchronous client for multi-proc EngineCore."""
+    """Synchronous client for multi-proc EngineCore.
+
+    供离线 LLM 使用。独立线程阻塞读取 ZMQ 输出 socket：普通 EngineCore
+    输出放入线程安全 queue.Queue，utility 调用结果则按 call_id 唤醒对应
+    concurrent.futures.Future。调用方 get_output()/call_utility() 会阻塞
+    等待结果。
+    """
 
     @instrument(span_name="SyncMPClient init")
     def __init__(
@@ -743,6 +825,7 @@ class SyncMPClient(MPClient):
         resources.shutdown_path = shutdown_path
 
         def process_outputs_socket():
+            """输出线程主循环：接收引擎消息，区分普通输出与 utility 响应。"""
             assert isinstance(out_socket, zmq.Socket)
             shutdown_socket = ctx.socket(zmq.PAIR)
             try:
@@ -784,6 +867,7 @@ class SyncMPClient(MPClient):
         self.resources.output_socket = None
 
     def get_output(self) -> EngineCoreOutputs:
+        """从输出队列阻塞取下一批结果，并更新 DP wave 完成状态。"""
         # If an exception arises in process_outputs_socket task,
         # it is forwarded to the outputs_queue so we can raise it
         # from this (run_output_handler) task to shut down the server.
@@ -796,6 +880,11 @@ class SyncMPClient(MPClient):
         return outputs
 
     def _send_input(self, request_type: EngineCoreRequestType, request: Any):
+        """编码并发送一条 EngineCore 控制/请求消息。
+
+        消息包含目标 engine identity、请求类型和序列化负载。存在辅助
+        tensor buffer 时使用 track=True，延迟释放请求对象。
+        """
         self.ensure_alive()
         self.free_pending_messages()
         # (Identity, RequestType, SerializedRequest)
@@ -810,6 +899,12 @@ class SyncMPClient(MPClient):
         self.add_pending_message(tracker, request)
 
     def call_utility(self, method: str, *args) -> Any:
+        """同步调用 EngineCore 的管理/工具方法并等待返回。
+
+        每个调用用唯一 call_id 注册 Future；输出线程收到对应的
+        UtilityOutput 后设置结果或异常。缓存、LoRA、profiling、sleep
+        等非推理请求都复用这条 RPC 式通道。
+        """
         call_id = uuid.uuid1().int >> 64
         future: Future[Any] = Future()
         self.utility_results[call_id] = future
@@ -885,7 +980,13 @@ class SyncMPClient(MPClient):
 
 
 class AsyncMPClient(MPClient):
-    """Asyncio-compatible client for multi-proc EngineCore."""
+    """Asyncio-compatible client for multi-proc EngineCore.
+
+    供 AsyncLLM 使用。一个 asyncio 后台任务持续 await ZMQ 输出，普通输出
+    放入 asyncio.Queue，utility 响应按 call_id 设置对应的 asyncio.Future；
+    发送 ADD/ABORT/UTILITY 也是非阻塞协程。输出任务可在构造时启动，
+    或在首次请求/获取输出时惰性启动。
+    """
 
     @instrument(span_name="AsyncMPClient init")
     def __init__(
@@ -919,6 +1020,7 @@ class AsyncMPClient(MPClient):
             pass
 
     def _ensure_output_queue_task(self):
+        """确保唯一的 ZMQ 接收协程已启动，避免重复消费同一个 socket。"""
         resources = self.resources
         if resources.output_queue_task is not None:
             return
@@ -940,6 +1042,7 @@ class AsyncMPClient(MPClient):
         ) = getattr(self.__class__, "eep_process_engine_core_notification", None)
 
         async def process_outputs_socket():
+            """异步接收循环：分发 utility/EEP 通知，并缓存普通引擎输出。"""
             try:
                 while True:
                     frames = await output_socket.recv_multipart(copy=False)
@@ -988,6 +1091,7 @@ class AsyncMPClient(MPClient):
         )
 
     async def get_output_async(self) -> EngineCoreOutputs:
+        """等待下一批普通输出；接收任务异常时在此重新抛出。"""
         self._ensure_output_queue_task()
         # If an exception arises in process_outputs_socket task,
         # it is forwarded to the outputs_queue so we can raise it
@@ -1004,6 +1108,7 @@ class AsyncMPClient(MPClient):
         request: Any,
         engine: EngineIdentity | None = None,
     ) -> Awaitable[Any]:
+        """将请求编码后发往指定 engine；默认发送给 self.core_engine。"""
         if engine is None:
             engine = self.core_engine
 
@@ -1016,6 +1121,9 @@ class AsyncMPClient(MPClient):
         """
         objects is a reference to retain until zmq is finished with the
         buffers, in case they were extracted from tensors in the request.
+
+        在消息前附上目标 engine identity 并异步发送。若存在零拷贝 tensor
+        buffer，则通过发送跟踪回调保留 objects，直到 ZMQ 不再需要底层内存。
         """
         self.ensure_alive()
         self.free_pending_messages()
@@ -1036,11 +1144,13 @@ class AsyncMPClient(MPClient):
         return future
 
     async def call_utility_async(self, method: str, *args) -> Any:
+        """在默认 EngineCore 上异步执行 utility 方法并等待结果。"""
         return await self._call_utility_async(method, *args, engine=self.core_engine)
 
     async def _call_utility_async(
         self, method: str, *args, engine: EngineIdentity
     ) -> Any:
+        """call_utility_async 的可指定 engine 版本，按 call_id 等待 Future。"""
         call_id = uuid.uuid1().int >> 64
         future = asyncio.get_running_loop().create_future()
         self.utility_results[call_id] = future
@@ -1056,6 +1166,7 @@ class AsyncMPClient(MPClient):
         return await self.call_utility_async("get_supported_tasks")
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
+        """提交请求并标记所属前端 client_index，随后确保接收任务运行。"""
         request.client_index = self.client_index
         await self._send_input(EngineCoreRequestType.ADD, request)
         self._ensure_output_queue_task()
@@ -1136,7 +1247,14 @@ class AsyncMPClient(MPClient):
 
 class DPAsyncMPClient(AsyncMPClient):
     """Asyncio-compatible client for multi-proc, multi-engine (data parallel)
-    EngineCore. Assumes external load-balancing by default."""
+    EngineCore. Assumes external load-balancing by default.
+
+    每个 DP rank 对应一个 EngineCore identity。本类维护 current_wave、
+    engines_running 和各 engine 的 waiting/running 统计，并在引擎空闲时
+    通过 coordinator 发送 FIRST_REQ，唤醒其他 DP 引擎执行 dummy EP loop。
+    默认 get_core_engine_for_request() 固定返回 core_engine，因此适用于
+    外部负载均衡；内部负载均衡由 DPLBAsyncMPClient 覆盖。
+    """
 
     def __init__(
         self,
@@ -1177,6 +1295,12 @@ class DPAsyncMPClient(AsyncMPClient):
             pass
 
     def _ensure_stats_update_task(self):
+        """启动 DP 统计/唤醒事件循环。
+
+        一路接收 coordinator 发布的各 EngineCore waiting/running 计数和
+        wave 状态；另一路接收本客户端的 FIRST_REQ/扩缩容控制消息。统计
+        事件只保留最新一批，供内部负载均衡选路。
+        """
         resources = self.resources
         if resources.stats_update_task is not None:
             return
@@ -1186,6 +1310,7 @@ class DPAsyncMPClient(AsyncMPClient):
         assert len(self.engine_ranks_managed) > 0
 
         async def run_engine_stats_update_task():
+            """持续处理 coordinator 统计、首个请求唤醒和弹性 EP 扩容通知。"""
             with (
                 make_zmq_socket(self.ctx, stats_addr, zmq.XSUB, linger=0) as socket,
                 make_zmq_socket(
@@ -1294,6 +1419,7 @@ class DPAsyncMPClient(AsyncMPClient):
         )
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
+        """选择目标 DP engine 并发送请求；引擎组休眠时先发送唤醒通知。"""
         self._ensure_stats_update_task()
 
         request.current_wave = self.current_wave
@@ -1311,12 +1437,18 @@ class DPAsyncMPClient(AsyncMPClient):
         self._ensure_output_queue_task()
 
     def get_core_engine_for_request(self, request: EngineCoreRequest):
+        """返回请求目标 engine；外部 LB 模式下始终使用本客户端绑定的 rank。"""
         return self.core_engine
 
 
 class DPLBAsyncMPClient(DPAsyncMPClient):
     """Asyncio-compatible client for multi-proc, multi-engine (data parallel)
-    EngineCore. Load-balances between multiple engine processes."""
+    EngineCore. Load-balances between multiple engine processes.
+
+    客户端内部负载均衡：优先使用请求显式指定的 data_parallel_rank，否则
+    根据各 engine 的 waiting/running 计数选择目标，并记录 request_id ->
+    engine 映射，以便 abort 时把取消消息发到正确的 EngineCore。
+    """
 
     def __init__(
         self,
@@ -1348,6 +1480,13 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         ) // client_count
 
     def get_core_engine_for_request(self, request: EngineCoreRequest) -> EngineIdentity:
+        """为请求选择 DP engine，并保存路由结果供后续 abort 使用。
+
+        未显式指定 rank 时，以 waiting * 4 + running 作为负载分数选择
+        最小值；起始位置按 client_index 分散，避免多个前端同时选择同一
+        个空闲 engine。选择后立即增加本地 waiting 估计值，弥补统计更新
+        周期内的滞后。
+        """
         # Engines are in rank order.
         if (eng_index := request.data_parallel_rank) is None and (
             eng_index := get_late_interaction_engine_index(
@@ -1378,6 +1517,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         return chosen_engine
 
     async def call_utility_async(self, method: str, *args) -> Any:
+        """向所有 DP engine 广播 utility 调用，只返回第一个 engine 的结果。"""
         # Only the result from the first engine is returned.
         return (
             await asyncio.gather(
@@ -1392,6 +1532,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
     async def process_engine_outputs(
         self: "DPLBAsyncMPClient", outputs: EngineCoreOutputs
     ):
+        """请求结束后删除路由记录，避免 reqs_in_flight 无限增长。"""
         if outputs.finished_requests and self.reqs_in_flight:
             for req_id in outputs.finished_requests:
                 self.reqs_in_flight.pop(req_id, None)
@@ -1400,6 +1541,12 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
     async def eep_process_engine_core_notification(
         self: "DPLBAsyncMPClient", notification_data: tuple[str, int]
     ):
+        """汇总弹性 EP 各 rank 的重配置通知。
+
+        同类通知达到目标引擎数量后，再推进下一阶段（通知旧 engine、
+        完成缩容或释放扩缩容缓存）；RECONFIGURE_FINISHED 通过特殊
+        UtilityOutput 唤醒等待切换完成的 scale 协程。
+        """
         cache = self.eep_scaling_cache
         notification_type_str, dp_rank = notification_data
         try:
@@ -1458,6 +1605,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                 self.eep_scaling_cache = None
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
+        """按目标 engine 对 abort 分组，确保取消消息路由到正确的 DP rank。"""
         if not request_ids or self.resources.engine_dead:
             return
 
@@ -1477,10 +1625,15 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
     async def _abort_requests(
         self, request_ids: list[str], engine: EngineIdentity
     ) -> None:
+        """向指定 DP engine 发送一批 abort 请求。"""
         await self._send_input(EngineCoreRequestType.ABORT, request_ids, engine)
 
     async def scale_elastic_ep(self, new_data_parallel_size: int) -> None:
-        """Scale elastic EP data parallel size"""
+        """Scale elastic EP data parallel size
+
+        弹性调整 DP/EP 引擎数量；仅支持 Ray DP backend，并根据目标大小
+        进入 _scale_up_elastic_ep() 或 _scale_down_elastic_ep()。
+        """
         cur_data_parallel_size = len(self.core_engines)
 
         assert new_data_parallel_size != cur_data_parallel_size, (

@@ -43,8 +43,18 @@ class AsyncOutputFuture(Future):
 
 
 class UniProcExecutor(Executor):
+    """单进程执行器：只创建一个 driver Worker，并在本地直接调用其方法。
+
+    collective_rpc() 不经过跨进程消息队列；execute_model() 可通过已完成
+    Future 或 AsyncModelRunnerOutput 适配 non_block 接口。支持 async
+    scheduling，适合单卡、调试以及不需要多 Worker 的部署。
+    """
+
     def _init_executor(self) -> None:
-        """Initialize the worker and load the model."""
+        """Initialize the worker and load the model.
+
+        创建 WorkerWrapperBase，初始化设备和分布式环境，并加载模型权重。
+        """
         self.driver_worker = WorkerWrapperBase(rpc_rank=0)
         distributed_init_method, rank, local_rank = self._distributed_args()
         kwargs = dict(
@@ -75,6 +85,7 @@ class UniProcExecutor(Executor):
 
     @cached_property
     def max_concurrent_batches(self) -> int:
+        """async scheduling 时允许两个批次在流水线中重叠，否则为 1。"""
         return 2 if self.scheduler_config.async_scheduling else 1
 
     def collective_rpc(  # type: ignore[override]
@@ -86,6 +97,11 @@ class UniProcExecutor(Executor):
         non_block: bool = False,
         single_value: bool = False,
     ) -> Any:
+        """在本地 driver worker 上执行方法。
+
+        默认按 collective_rpc 协议返回单元素列表；single_value=True 时
+        直接返回 Worker 结果。non_block=True 时将结果包装为 Future。
+        """
         if kwargs is None:
             kwargs = {}
 
@@ -161,6 +177,10 @@ class ExecutorWithExternalLauncher(UniProcExecutor):
     work together to process the same prompts. When scheduling is
     deterministic, all the engines will generate the same outputs,
     and they don't need to synchronize the states with each other.
+
+    每个 torchrun 进程仍只创建一个本地 Worker，但多个进程共同参与
+    张量并行；分布式初始化使用 env://，可用显存取所有 rank 的最小值。
+    该路径要求确定性执行，因此需要关闭 V1 多进程 EngineCore 模式。
     """
 
     def _init_executor(self) -> None:

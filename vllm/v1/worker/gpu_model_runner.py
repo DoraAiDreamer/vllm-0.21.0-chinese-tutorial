@@ -399,6 +399,13 @@ class ExecuteModelState(NamedTuple):
 class GPUModelRunner(
     LoRAModelRunnerMixin, KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin
 ):
+    """GPU 模型执行器：连接 SchedulerOutput、具体模型和采样器。
+
+    负责更新持久化 batch、准备 input_ids/positions/attention metadata、
+    选择 CUDA Graph/分布式执行方式、调用 self.model（例如
+    Qwen3ForCausalLM），再计算 logits、采样并组装 ModelRunnerOutput。
+    """
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -3588,6 +3595,9 @@ class GPUModelRunner(
 
         Returns:
             Model output tensor
+
+        对 Qwen3 而言，这里进入 Qwen3ForCausalLM.forward()，随后依次经过
+        Qwen3Model、多个 Qwen3DecoderLayer、Qwen3Attention 和 MLP。
         """
         return self.model(
             input_ids=input_ids,
@@ -3857,6 +3867,13 @@ class GPUModelRunner(
         scheduler_output: "SchedulerOutput",
         intermediate_tensors: IntermediateTensors | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
+        """执行一个调度批次的完整 Runner 流程。
+
+        主要阶段：更新请求/batch 状态 -> 准备输入和 Attention metadata ->
+        模型前向 -> pooling 或 logits -> 采样/投机解码 -> 生成
+        ModelRunnerOutput。PP 非末级可能返回 IntermediateTensors；分离
+        采样时可能返回 None，由 Worker.sample_tokens() 继续。
+        """
         if self.execute_model_state is not None:
             raise RuntimeError(
                 "State error: sample_tokens() must be called "
@@ -3895,7 +3912,8 @@ class GPUModelRunner(
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
             self.synchronize_input_prep(),
         ):
-            # Update persistent batch states.
+            # 根据本步调度更新持久化 batch：新增/移除请求、block table、
+            # 已计算 token、采样参数和多模态信息等。
             deferred_state_corrections_fn = self._update_states(scheduler_output)
 
             if has_ec_transfer() and not get_ec_transfer().is_consumer:
@@ -3938,6 +3956,8 @@ class GPUModelRunner(
             max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
             num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
 
+            # 准备模型输入张量、positions、slot mapping 和 Attention metadata；
+            # logits_indices 标出哪些位置的 hidden states 需要计算 logits。
             logits_indices, spec_decode_metadata = self._prepare_inputs(
                 scheduler_output,
                 num_scheduled_tokens_np,
@@ -4092,6 +4112,7 @@ class GPUModelRunner(
         )
 
         # Run the model.
+        # 调用具体模型前向；Qwen3 在这里进入 Qwen3ForCausalLM.forward()。
         # Use persistent buffers for CUDA graphs.
         # When spec decode is enabled, defer connector finalization
         # (wait_for_save + clear metadata) until after draft model runs.
@@ -4149,6 +4170,8 @@ class GPUModelRunner(
                         kv_connector_output,
                     )
 
+                # 只对需要采样的位置计算 logits，避免对全部 prompt token
+                # 都投影到庞大词表；随后进入 sampler/rejection sampler。
                 sample_hidden_states = hidden_states[logits_indices]
                 logits = self.model.compute_logits(sample_hidden_states)
             else:

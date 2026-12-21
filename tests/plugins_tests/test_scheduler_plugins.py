@@ -10,6 +10,8 @@ from vllm.v1.engine.llm_engine import LLMEngine
 
 
 class DummyV1Scheduler(Scheduler):
+    """测试用自定义调度器：通过 schedule() 抛异常验证插件类确实被加载。"""
+
     def schedule(self):
         raise Exception("Exception raised by DummyV1Scheduler")
 

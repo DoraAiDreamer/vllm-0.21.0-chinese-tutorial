@@ -192,6 +192,9 @@ class OpenAIServingRender:
 
         Called directly by render_chat_request and delegated to by
         OpenAIServingChat.render_chat_request after its engine-aware checks.
+
+        Chat 请求的核心预处理：校验工具调用配置和 chat template，再把 messages
+        渲染成对话历史与 EngineInput。此处不检查模型是否存在，也不调用引擎生成。
         """
         tokenizer = self.renderer.tokenizer
 
@@ -230,6 +233,8 @@ class OpenAIServingRender:
                     "--tool-call-parser to be set"
                 )
 
+        # 根据 tool_choice 决定是否把 tools 传给模板；当选择 none 且配置要求
+        # 排除工具定义时，模板中将不包含 tools，避免模型继续尝试调用工具。
         if request.tools is None or (
             request.tool_choice == "none" and self.exclude_tools_when_tool_choice_none
         ):
@@ -247,6 +252,8 @@ class OpenAIServingRender:
             if error_check_ret is not None:
                 return error_check_ret
 
+            # 常规模型路径：应用 chat template、处理多模态数据并分词，
+            # 生成的 engine_inputs 将直接用于后续 engine_client.generate()。
             conversation, engine_inputs = await self.preprocess_chat(
                 request,
                 request.messages,

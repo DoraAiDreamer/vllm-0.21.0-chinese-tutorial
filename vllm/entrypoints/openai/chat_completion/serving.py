@@ -80,6 +80,13 @@ logger = init_logger(__name__)
 
 
 class OpenAIServingChat(OpenAIServing):
+    """Chat Completions 业务服务：连接 HTTP 协议与推理引擎。
+
+    负责模型/引擎检查、对话模板渲染、采样参数构造、推理请求提交，
+    以及 reasoning、工具调用、logprobs 和 usage 等响应内容的协议转换。
+    实例在服务启动时创建，并保存在 app.state 中供所有请求共享。
+    """
+
     def __init__(
         self,
         engine_client: EngineClient,
@@ -208,6 +215,9 @@ class OpenAIServingChat(OpenAIServing):
         Returns:
             A tuple of (conversation, engine_inputs) on success,
             or an ErrorResponse on failure.
+
+        在共享渲染逻辑之前增加 Chat 侧检查：模型/LoRA 是否可用、引擎是否存活。
+        成功时返回原始对话消息（供工具调用等后处理使用）和可提交给引擎的输入。
         """
         error_check_ret = await self._check_model(request)
         if error_check_ret is not None:
@@ -233,6 +243,9 @@ class OpenAIServingChat(OpenAIServing):
         See https://platform.openai.com/docs/api-reference/chat/create
         for the API specification. This API mimics the OpenAI
         Chat Completion API.
+
+        Chat 请求的统一入口。外层额外处理 KV transfer 拒绝后的清理，
+        实际流程见 _create_chat_completion()。
         """
         return await self._with_kv_transfer_rejection_cleanup(
             self._create_chat_completion(request, raw_request), request, raw_request
@@ -243,7 +256,8 @@ class OpenAIServingChat(OpenAIServing):
         request: ChatCompletionRequest,
         raw_request: Request | None = None,
     ) -> AsyncGenerator[str, None] | ChatCompletionResponse | ErrorResponse:
-        # Streaming response
+        # 准备分词器与本次请求的 chat template 参数；reasoning parser 用于
+        # 在输出中分离思考内容与正式回答。
         tokenizer = self.renderer.tokenizer
         assert tokenizer is not None
         chat_template_kwargs = self._effective_chat_template_kwargs(request)
@@ -253,12 +267,16 @@ class OpenAIServingChat(OpenAIServing):
                 tokenizer,
                 chat_template_kwargs=chat_template_kwargs,  # type: ignore[call-arg]
             )
+        # 校验模型/引擎并渲染 messages：应用模板、处理工具和多模态内容，
+        # 得到对话历史与一个或多个引擎输入；失败时直接返回 ErrorResponse。
         result = await self.render_chat_request(request)
         if isinstance(result, ErrorResponse):
             return result
 
         conversation, engine_inputs = result
 
+        # 生成 OpenAI 风格的 chatcmpl-* 请求 ID，并记录到 raw_request.state，
+        # 供日志、链路追踪以及流式响应中的元数据关联使用。
         request_id = (
             f"chatcmpl-{self._base_request_id(raw_request, request.request_id)}"
         )
@@ -274,7 +292,8 @@ class OpenAIServingChat(OpenAIServing):
         # Extract data_parallel_rank from header (router can inject it)
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
 
-        # Schedule the request and get the result generator.
+        # 为每个 EngineInput 计算生成长度和采样参数，并向引擎提交异步生成请求。
+        # 普通 chat 请求这里只有一个输入；子请求 ID 用于区分多 prompt 场景。
         max_model_len = self.model_config.max_model_len
         generators: list[AsyncGenerator[RequestOutput, None]] = []
         for i, engine_input in enumerate(engine_inputs):
@@ -286,6 +305,7 @@ class OpenAIServingChat(OpenAIServing):
                 request_id if len(engine_inputs) == 1 else f"{request_id}_{i}"
             )
 
+            # 结合 prompt 长度、模型上下文上限和默认生成配置校验/截断 max_tokens。
             max_tokens = get_max_tokens(
                 max_model_len,
                 request.max_completion_tokens
@@ -344,6 +364,8 @@ class OpenAIServingChat(OpenAIServing):
                 else:
                     reasoning_ended = None
 
+                # 通过 EngineClient 提交给后端引擎，返回 RequestOutput 异步流；
+                # 此处尚未开始逐 token 解析和构造 HTTP 响应。
                 generator = self.engine_client.generate(
                     engine_input,
                     sampling_params,
@@ -366,6 +388,8 @@ class OpenAIServingChat(OpenAIServing):
         (result_generator,) = generators
 
         if request.stream:
+            # 流式：立即返回异步生成器；路由层将其包装成 StreamingResponse，
+            # 后续每收到引擎增量输出就解析并 yield 一个 SSE 数据块。
             return self.chat_completion_stream_generator(
                 request,
                 result_generator,
@@ -378,6 +402,7 @@ class OpenAIServingChat(OpenAIServing):
                 chat_template_kwargs=chat_template_kwargs,
             )
 
+        # 非流式：等待引擎生成结束，聚合最终输出后返回一个完整响应对象。
         return await self.chat_completion_full_generator(
             request,
             result_generator,
@@ -406,6 +431,11 @@ class OpenAIServingChat(OpenAIServing):
         reasoning_parser: ReasoningParser | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
     ) -> AsyncGenerator[str, None]:
+        """消费引擎的增量输出，生成 OpenAI Chat Completion SSE 数据块。
+
+        首块通常携带 assistant role，随后输出内容/reasoning/工具调用增量，
+        最后按配置发送 usage，并以 ``data: [DONE]`` 结束。
+        """
         created_time = int(time.time())
         chunk_object_type: Final = "chat.completion.chunk"
         first_iteration = True
@@ -1011,6 +1041,7 @@ class OpenAIServingChat(OpenAIServing):
         request_metadata: RequestResponseMetadata,
         reasoning_parser: ReasoningParser | None = None,
     ) -> ErrorResponse | ChatCompletionResponse:
+        """等待并汇总全部引擎输出，构造一次性返回的完整 ChatCompletionResponse。"""
         created_time = int(time.time())
         final_res: RequestOutput | None = None
 

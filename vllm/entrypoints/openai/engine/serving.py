@@ -626,28 +626,50 @@ class OpenAIServing:
         request: ChatCompletionRequest | CompletionRequest | ResponsesRequest,
         raw_request: Request | None,
     ) -> _T:
-        """Wrap a `create_*` coroutine so that, if it raises or returns an
-        ErrorResponse (i.e. the request never reached the engine), the KV
-        connector is notified to free any pinned remote-prefill blocks."""
+        """请求未进入正常生成路径时，清理远端 Prefill 预占的 KV 资源。
+
+        仅在已配置 KV connector，且请求的 kv_transfer_params 包含
+        do_remote_prefill=true 时生效。被包装的 create_* 协程抛出异常
+        （包括取消）或返回 ErrorResponse 时，通知引擎执行拒绝清理；返回正常
+        响应或流式响应生成器时则不通知。通知自身失败只记录日志，不覆盖
+        原始响应或异常，也不影响原始异常继续向上传播。
+        """
         kv_transfer_params = self.has_kv_connector and request.kv_transfer_params
         if not kv_transfer_params or not kv_transfer_params.get("do_remote_prefill"):
+            # 普通请求或不需要远端 prefill 的请求无需补偿，直接执行原流程。
             return await awaitable
 
+        # 默认需要清理；只有业务层返回非 ErrorResponse 才视为无需拒绝通知。
         notify = True
         try:
             result = await awaitable
             if not isinstance(result, ErrorResponse):
+                # 完整响应、流式生成器等正常结果均不触发拒绝清理。
                 notify = False
             return result
         finally:
             if notify:
+                # 此时请求可能因参数校验、预处理失败或异常而未能正常提交，
+                # 需要通过 abort_immediately 的占位请求触发 connector 的
+                # request_finished 钩子，释放 P 节点提前固定的 KV blocks。
+                logger.info(
+                    "Request %s requires KV-transfer rejection cleanup; "
+                    "notifying the engine to release pinned remote-prefill blocks",
+                    request.request_id,
+                )
                 try:
                     await self.engine_client.notify_kv_transfer_request_rejected(
                         request.request_id,
                         kv_transfer_params,
                         data_parallel_rank=self._get_data_parallel_rank(raw_request),
                     )
+                    logger.debug(
+                        "KV-transfer rejection cleanup notification completed "
+                        "for request %s",
+                        request.request_id,
+                    )
                 except Exception:
+                    # 保留原始业务结果/异常；清理通知失败不能替代它向上抛出。
                     logger.warning(
                         "Failed to notify KV connector about rejected request %s",
                         request.request_id,

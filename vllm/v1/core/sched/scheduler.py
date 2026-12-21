@@ -60,6 +60,17 @@ logger = init_logger(__name__)
 
 
 class Scheduler(SchedulerInterface):
+    """vLLM V1 默认同步调度器。
+
+    维护 requests、waiting、skipped_waiting 和 running 等请求状态，结合
+    token 预算、优先级策略、KV Cache 管理器、encoder cache、KV connector
+    与结构化输出约束生成 SchedulerOutput；模型执行后再通过
+    update_from_output() 写回 token、判断停止并释放资源。
+
+    “同步”指在 schedule() 返回后立即增加 num_computed_tokens，不等同于
+    阻塞式 HTTP；开启 async_scheduling 时使用其子类 AsyncScheduler。
+    """
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -71,6 +82,13 @@ class Scheduler(SchedulerInterface):
         include_finished_set: bool = False,
         log_stats: bool = False,
     ) -> None:
+        """初始化请求队列、调度约束、KV/encoder cache 和可选连接器。
+
+        max_num_scheduled_tokens 控制单步 token 预算；finished_req_ids
+        记录待通知 Runner 清理的结束请求；connector 负责 P/D 分离或
+        KV offloading 场景下的远端 KV 传输；mm_registry 用于计算多模态
+        encoder 的预算和缓存容量。
+        """
         self.vllm_config = vllm_config
         self.scheduler_config = vllm_config.scheduler_config
         self.cache_config = vllm_config.cache_config
@@ -308,6 +326,13 @@ class Scheduler(SchedulerInterface):
         return num_new_tokens
 
     def schedule(self) -> SchedulerOutput:
+        """执行一次调度并生成交给模型 Runner 的本步批次。
+
+        主要顺序：先推进 running 请求，再在 token/KV/encoder 预算允许时
+        接纳 waiting 请求；必要时抢占或跳过暂时无法满足条件的请求。
+        随后构造 block tables、多模态和 KV connector 元数据，并调用
+        _update_after_schedule() 预推进 computed token 计数。
+        """
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -912,6 +937,9 @@ class Scheduler(SchedulerInterface):
 
         NOTE: The request should be popped from the running queue outside of this
         method.
+
+        释放已占用的 KV/encoder 资源，将 computed tokens 清零并转为
+        PREEMPTED，随后放回 waiting 队首，等待后续重新 prefill。
         """
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
@@ -930,6 +958,12 @@ class Scheduler(SchedulerInterface):
         self.waiting.prepend_request(request)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        """调度完成后预推进 computed tokens，并清空已下发的 finished 集合。
+
+        这样下一步可以继续调度未完成的 prefill chunk；若后续采样拒绝了
+        部分投机 token，update_from_output() 会再修正计数。AsyncScheduler
+        覆盖此方法以增加 output placeholders。
+        """
         # Advance the number of computed tokens for the request AFTER
         # the request is scheduled.
         # 1. The scheduler_output of the current step has to include the
@@ -1250,6 +1284,13 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        """消费本步模型输出并推进请求生命周期。
+
+        将采样 token 写回请求、检查停止条件、处理抢占/KV 加载失败和
+        connector 状态、回收结束请求资源，并生成按 client_index 分组的
+        EngineCoreOutputs。Prefill chunk 通常没有新输出 token，只有最后
+        一个 chunk 或 decode 步骤才会产生采样结果。
+        """
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
@@ -1559,6 +1600,11 @@ class Scheduler(SchedulerInterface):
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int]
     ) -> tuple[list[int], bool]:
+        """追加本步生成的 token 并逐个检查停止条件。
+
+        若在某个 token 处停止，会裁掉其后的多余新 token。返回实际保留的
+        token 列表和 stopped 标志；AsyncScheduler 会进一步结算 placeholders。
+        """
         # Append generated tokens and check for stop. Note that if
         # a request is still being prefilled, we expect the model runner
         # to return empty token ids for the request.
@@ -1663,6 +1709,12 @@ class Scheduler(SchedulerInterface):
         return len(self.running), len(self.waiting) + len(self.skipped_waiting)
 
     def add_request(self, request: Request) -> None:
+        """加入新请求，或向同 request_id 的流式输入会话追加数据块。
+
+        新请求进入 waiting 队列并记录 QUEUED 事件；resumable 请求会创建
+        streaming_queue。若同一会话正在等待下一块输入，则直接更新会话，
+        输入流结束时执行相应完成/中止处理。
+        """
         existing = self.requests.get(request.request_id)
         if existing is not None:
             update = StreamingUpdate.from_request(request)
@@ -1697,6 +1749,10 @@ class Scheduler(SchedulerInterface):
         Returns:
             Tuple of (req_id, client_index) for requests that were aborted. Will not
             include any that were already finished.
+
+        从 waiting/running 等队列中查找并结束目标请求，释放相应资源；
+        已经结束或不存在的 request_id 会被忽略。finished_req_ids 会保留到
+        后续 schedule()，通知 Worker 清理持久批次中的请求状态。
         """
         assert RequestStatus.is_finished(finished_status)
         if isinstance(request_ids, str):
@@ -1778,6 +1834,11 @@ class Scheduler(SchedulerInterface):
         self._pause_state = pause_state
 
     def get_num_unfinished_requests(self) -> int:
+        """返回当前仍可视为活跃的请求数（会受 pause 状态影响）。
+
+        PAUSED_ALL 时返回 0，使引擎可进入 idle 等待；PAUSED_NEW 时只统计
+        running。正常状态下统计 waiting（扣除等待流式输入的请求）和 running。
+        """
         if self._pause_state == PauseState.PAUSED_ALL:
             return 0
         if self._pause_state == PauseState.PAUSED_NEW:
@@ -1801,6 +1862,10 @@ class Scheduler(SchedulerInterface):
         preempted and moved to the waiting queue.
         Otherwise, this method will only reset the KV prefix cache when there
         is no running requests taking KV cache.
+
+        强制重置时会先逆序抢占所有 running 请求并清掉异步输出占位状态，
+        使 KV block 引用能够释放；reset_connector=True 时还会清理远端
+        connector 缓存。返回总体是否重置成功。
         """
         if reset_running_requests:
             # For logging.
@@ -1867,6 +1932,11 @@ class Scheduler(SchedulerInterface):
         cudagraph_stats: CUDAGraphStat | None = None,
         perf_stats: PerfStats | None = None,
     ) -> SchedulerStats | None:
+        """汇总本步请求队列、KV/前缀缓存、投机解码和性能指标。
+
+        log_stats=False 时返回 None；connector 前缀缓存统计在读取后开启
+        新一轮计数。
+        """
         if not self.log_stats:
             return None
         prefix_cache_stats = self.kv_cache_manager.make_prefix_cache_stats()

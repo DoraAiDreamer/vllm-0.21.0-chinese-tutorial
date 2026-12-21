@@ -39,6 +39,19 @@ class Executor(ABC):
 
     An executor is responsible for executing the model on one device,
     or it can be a distributed executor that can execute the model on multiple devices.
+
+    Executor 是 EngineCore 与 Worker 之间的执行代理：接收 Scheduler 产生的
+    SchedulerOutput，通过 collective_rpc 调度一个或多个 Worker 执行模型，
+    并返回 ModelRunnerOutput。它不负责请求排队、KV block 分配或停止判断，
+    这些由 Scheduler 负责。
+
+    主要实现：
+    * UniProcExecutor：单进程单 Worker，本地直接调用。
+    * MultiprocExecutor：单机多进程 Worker，通过消息队列/IPC 协作。
+    * RayDistributedExecutor：基于 Ray Actor 的分布式 Worker。
+    * RayExecutorV2：复用 Multiproc 控制面、Worker 使用 Ray Actor。
+    * ExecutorWithExternalLauncher：配合 torchrun 等外部启动器。
+    自定义后端可通过 distributed_executor_backend 指定 Executor 子类。
     """
 
     uses_ray: bool = False  # whether the executor uses Ray for orchestration.
@@ -46,6 +59,7 @@ class Executor(ABC):
 
     @staticmethod
     def get_class(vllm_config: VllmConfig) -> type["Executor"]:
+        """根据 distributed_executor_backend 选择内置或自定义 Executor 类。"""
         executor_class: type[Executor]
         parallel_config = vllm_config.parallel_config
         distributed_executor_backend = parallel_config.distributed_executor_backend
@@ -106,6 +120,7 @@ class Executor(ABC):
         self.device_config = vllm_config.device_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
+        # 子类在此创建 Worker、初始化设备/分布式环境并加载模型权重。
         self._init_executor()
         self.is_sleeping = False
         self.sleeping_tags: set[str] = set()
@@ -113,12 +128,17 @@ class Executor(ABC):
 
     @abstractmethod
     def _init_executor(self) -> None:
+        """创建并初始化执行后端/Worker，由各实现决定具体进程或 Actor 模型。"""
         raise NotImplementedError
 
     def initialize_from_config(self, kv_cache_configs: list[KVCacheConfig]) -> None:
         """
         Initialize the KV caches and begin the model execution loop of the
         underlying workers.
+
+        在 EngineCore 完成显存分析和 KV Cache 分配决策后调用：先让各
+        Worker 按配置初始化 KV Cache，再编译/预热模型。kv_cache_configs
+        通常按 Worker rank 提供；编译耗时会汇总回 vllm_config。
         """
         self.collective_rpc("initialize_from_config", args=(kv_cache_configs,))
         compilation_times: list[CompilationTimes] = self.collective_rpc(
@@ -144,9 +164,11 @@ class Executor(ABC):
         pass
 
     def determine_available_memory(self) -> list[int]:  # in bytes
+        """测量各 Worker 可用于 KV Cache 的剩余显存（字节）。"""
         return self.collective_rpc("determine_available_memory")
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
+        """获取各 Worker 上模型各层所需的 KV Cache 类型与规格。"""
         return self.collective_rpc("get_kv_cache_spec")
 
     @overload
@@ -181,6 +203,10 @@ class Executor(ABC):
         Note:
             It is recommended to use this API to only pass control messages,
             and set up data-plane communication to pass data.
+
+        中文说明：在所有 Worker 上执行同名方法或可调用对象。返回每个
+        Worker 的结果列表；non_block=True 时返回可等待的 Future。具体的
+        进程间广播、结果收集和失败传播由子类实现。
         """
         pass
 
@@ -221,6 +247,12 @@ class Executor(ABC):
     def execute_model(
         self, scheduler_output: SchedulerOutput, non_block: bool = False
     ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]:
+        """将本步调度结果交给 Worker 执行模型前向。
+
+        通常只返回 driver/output rank 的结果，而不是所有 Worker 的列表。
+        返回 None 表示前向已完成但需要再调用 sample_tokens()；返回 Future
+        表示 non_block=True，调用方稍后通过 result() 等待。
+        """
         output = self.collective_rpc(  # type: ignore[call-overload]
             "execute_model", args=(scheduler_output,), non_block=non_block
         )
@@ -241,6 +273,10 @@ class Executor(ABC):
     def sample_tokens(
         self, grammar_output: GrammarOutput | None, non_block: bool = False
     ) -> ModelRunnerOutput | Future[ModelRunnerOutput]:
+        """在独立采样阶段生成 token，并应用 grammar_output 中的结构化约束。
+
+        仅当 execute_model() 返回 None、模型前向与采样分离时需要调用。
+        """
         output = self.collective_rpc(  # type: ignore[call-overload]
             "sample_tokens", args=(grammar_output,), non_block=non_block
         )
@@ -250,11 +286,13 @@ class Executor(ABC):
         self.collective_rpc("execute_dummy_batch")
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        """取出投机解码 proposer 产生的 draft token IDs，交给 Scheduler 更新。"""
         output: list[DraftTokenIds] = self.collective_rpc("take_draft_token_ids")
         return output[0]
 
     @property
     def max_concurrent_batches(self) -> int:
+        """执行器允许同时在流水线中推进的批次数，默认不启用 batch queue。"""
         return 1
 
     def profile(self, is_start: bool = True, profile_prefix: str | None = None):
@@ -289,6 +327,7 @@ class Executor(ABC):
 
     @cached_property  # Avoid unnecessary RPC calls
     def supported_tasks(self) -> tuple[SupportedTask, ...]:
+        """通过 Worker 查询并缓存模型支持的任务类型，如 generate/pooling。"""
         output: list[tuple[SupportedTask, ...]]
         output = self.collective_rpc("get_supported_tasks")
         return output[0]
