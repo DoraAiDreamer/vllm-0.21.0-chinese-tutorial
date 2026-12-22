@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 class EngineGenerateError(Exception):
-    """Raised when a AsyncLLM.generate() fails. Recoverable."""
+    """Raised when a AsyncLLM.generate() fails. Recoverable.
+
+    单个生成任务的未预期异常包装；通常会中止对应请求，引擎进程本身仍可能存活。
+    """
 
     pass
 

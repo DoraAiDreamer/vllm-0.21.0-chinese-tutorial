@@ -52,6 +52,10 @@ class RequestOutputCollector:
 
     When streaming deltas, RequestOutputs are merged if the
     producer gets ahead of the consumer.
+
+    每个请求一个异步输出队列：OutputProcessor 是生产者，AsyncLLM.generate()
+    是消费者。DELTA 模式会合并尚未消费的增量，FINAL_ONLY 模式保留最终结果；
+    异常也通过队列传递给等待中的生成协程。
     """
 
     def __init__(self, output_kind: RequestOutputKind, request_id: str):
@@ -130,6 +134,13 @@ class StreamingUpdate:
 
 
 class RequestState:
+    """前端持有的单请求输出状态。
+
+    保存 prompt/长度、采样参数、detokenizer、logprobs processor、父请求、
+    输出队列和统计信息。EngineCore 每次返回新 token 时都更新该状态，直到
+    请求 finished 后从 OutputProcessor 移除。
+    """
+
     def __init__(
         self,
         request_id: str,
@@ -436,7 +447,12 @@ class RequestState:
 
 
 class OutputProcessor:
-    """Process EngineCoreOutputs into RequestOutputs."""
+    """Process EngineCoreOutputs into RequestOutputs.
+
+    前端输出处理器：维护 internal/external request ID 映射和 RequestState，
+    对引擎输出执行增量反分词、stop string 检测、logprobs 整理、指标统计及
+    n 候选聚合。AsyncLLM 将结果放入每请求队列，LLMEngine 则同步收集返回。
+    """
 
     def __init__(
         self,
@@ -538,6 +554,7 @@ class OutputProcessor:
         request_index: int = 0,
         queue: RequestOutputCollector | None = None,
     ) -> None:
+        """注册新请求的输出状态；流式输入同 ID 的后续块走增量更新。"""
         request_id = request.request_id
         req_state = self.request_states.get(request_id)
         if req_state is not None:
@@ -620,6 +637,10 @@ class OutputProcessor:
 
         If you need to touch every element of the batch, do it from
         within the loop below.
+
+        返回 OutputProcessorOutput：request_outputs 供 LLMEngine 同步路径
+        返回（AsyncLLM 路径主要直接写入 queue），reqs_to_abort 则通知
+        EngineCore 清理因前端 stop string 等原因需要中止的请求。
         """
 
         request_outputs: list[RequestOutput | PoolingRequestOutput] = []

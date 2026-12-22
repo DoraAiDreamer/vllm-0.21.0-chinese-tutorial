@@ -31,8 +31,13 @@ the per-request row width allocated by the sampler's `LogprobTokenIdsState`."""
 
 
 class SamplingType(IntEnum):
+    """普通 SamplingParams 的解码类型，由 temperature 和 seed 决定。"""
+
+    # temperature < _SAMPLING_EPS：每步选择概率最大的 token，不做随机采样。
     GREEDY = 0
+    # temperature > 0 且未指定 seed：按 logits 概率随机采样。
     RANDOM = 1
+    # temperature > 0 且指定 seed：使用固定随机种子，便于复现结果。
     RANDOM_SEED = 2
 
 
@@ -177,10 +182,28 @@ class SamplingParams(
     Overall, we follow the sampling parameters from the OpenAI text completion
     API (https://platform.openai.com/docs/api-reference/completions/create).
     In addition, we support beam search, which is not supported by OpenAI.
+
+    引擎层统一的生成参数对象，贯穿请求校验、调度、停止判断、logits 处理、
+    采样和输出收集。API 请求通常先转为 ChatCompletionRequest 等协议模型，
+    再通过 to_sampling_params() 构造本对象。
+
+    默认值分两层理解：
+    * 直接构造 SamplingParams/from_optional 时使用这里的引擎默认值；
+    * OpenAI API 中未显式传 temperature、top_p 等字段时，还会先应用
+      服务端 default_sampling_params（可由 generation config 等形成），
+      最后才回退到协议层的 _DEFAULT_SAMPLING_PARAMS。
+
+    temperature 接近 0 时走 greedy sampling，并禁用 top_p/top_k/min_p
+    过滤；需要保留多个随机候选时使用 n>1。结构化输出、logit_bias 和
+    allowed_token_ids 会影响采样前的 logits，而不是模型前向本身。
     """
 
     n: int = 1
     """Number of outputs to return for the given prompt request.
+
+    普通采样中表示独立候选输出数量；greedy 时只能为 1。OpenAI 请求启用
+    use_beam_search 后，n 会转换为 BeamSearchParams.beam_width，即束宽，
+    不再表示独立随机样本数。
 
     The maximum allowed value is controlled by the ``VLLM_MAX_N_SEQUENCES``
     environment variable (default: 16384).
@@ -205,13 +228,23 @@ class SamplingParams(
     temperature: float = 1.0
     """Controls the randomness of the sampling. Lower values make the model
     more deterministic, while higher values make the model more random. Zero
-    means greedy sampling."""
+    means greedy sampling.
+
+    小于 _SAMPLING_EPS(1e-5) 时进入 greedy；此时 top_p/top_k/min_p 过滤
+    会被禁用。大于 0 时才是按概率随机采样。
+    """
     top_p: float = 1.0
     """Controls the cumulative probability of the top tokens to consider. Must
-    be in (0, 1]. Set to 1 to consider all tokens."""
+    be in (0, 1]. Set to 1 to consider all tokens.
+
+    nucleus sampling：仅在随机采样时生效，按累计概率截断候选 token。
+    """
     top_k: int = 0
     """Controls the number of top tokens to consider. Set to 0 (or -1) to
-    consider all tokens."""
+    consider all tokens.
+
+    仅在随机采样时生效；greedy 本身每步只取 argmax。
+    """
     min_p: float = 0.0
     """Represents the minimum probability for a token to be considered,
     relative to the probability of the most likely token. Must be in [0, 1].
@@ -346,6 +379,12 @@ class SamplingParams(
         skip_clone: bool = False,
         repetition_detection: RepetitionDetectionParams | None = None,
     ) -> "SamplingParams":
+        """从可空的 API 参数构造对象，将 None 替换为引擎默认值。
+
+        OpenAI 请求常用 None 表示“客户端未指定”，因此不能直接把 None
+        传给 temperature/top_p/n 等字段。logit_bias 的 key 会转成 token
+        ID，并按 OpenAI 规范将 bias 限制在 [-100, 100]。
+        """
         if logit_bias is not None:
             # Convert token_id to integer
             # Clamp the bias between -100 and 100 per OpenAI API spec
@@ -389,6 +428,13 @@ class SamplingParams(
         )
 
     def __post_init__(self) -> None:
+        """规范化输入并执行不依赖具体模型/tokenizer 的基础校验。
+
+        包括 stop 字符串转列表、布尔 logprobs 转数量、stop-string 输出
+        缓冲长度计算、参数范围检查、greedy 模式约束以及 EOS 停止集合初始化。
+        与词表大小、tokenizer、投机解码和结构化输出相关的校验则延后到
+        verify()。
+        """
         if 0 < self.temperature < _MAX_TEMP:
             logger.warning(
                 "temperature %s is less than %s, which may cause numerical "
@@ -443,6 +489,8 @@ class SamplingParams(
             self.skip_reading_prefix_cache = self.prompt_logprobs is not None
 
     def _verify_args(self) -> None:
+        """校验 n、penalty、temperature、top_p/k、长度、logprobs 和 stop 等
+        基础取值范围；错误会在请求进入引擎前暴露。"""
         if not isinstance(self.n, int):
             raise ValueError(f"n must be an int, but is of type {type(self.n)}")
         if self.n < 1:
@@ -537,6 +585,8 @@ class SamplingParams(
             )
 
     def _verify_greedy_sampling(self) -> None:
+        """greedy 每步只选概率最大的 token，同一 prompt 的多次结果相同，
+        因此不允许 n>1。"""
         if self.n > 1:
             raise ValueError(f"n must be 1 when using greedy sampling, got {self.n}.")
 
@@ -545,7 +595,12 @@ class SamplingParams(
         generation_config: dict[str, Any],
         eos_token_id: int | None = None,
     ) -> None:
-        """Update if there are non-default values from generation_config"""
+        """Update if there are non-default values from generation_config
+
+        将模型 generation_config / tokenizer 中的 EOS 信息合并到停止集合：
+        主 eos_token_id 由引擎单独处理，其余 EOS ID 会加入 stop_token_ids；
+        ignore_eos=True 时不把它们作为普通停止 token。
+        """
         if not self.ignore_eos:
             self._eos_token_id = eos_token_id
 
@@ -571,6 +626,10 @@ class SamplingParams(
                     self.stop_token_ids = list(eos_ids)
 
     def update_from_tokenizer(self, tokenizer: TokenizerLike) -> None:
+        """把 bad_words 编码成 token ID 序列，并检查是否超出词表范围。
+
+        同时尝试带/不带前导空格的编码，以覆盖词边界不同的情况。
+        """
         if not self.bad_words:
             return
         self._bad_words_token_ids = []
@@ -613,6 +672,7 @@ class SamplingParams(
 
     @cached_property
     def sampling_type(self) -> SamplingType:
+        """返回 GREEDY、带固定 seed 的 RANDOM_SEED 或普通 RANDOM。"""
         if self.temperature < _SAMPLING_EPS:
             return SamplingType.GREEDY
         if self.seed is not None:
@@ -643,7 +703,11 @@ class SamplingParams(
         return len(self.logprob_token_ids) if self.logprob_token_ids else None
 
     def clone(self) -> "SamplingParams":
-        """If skip_clone is True, uses shallow copy instead of deep copy."""
+        """If skip_clone is True, uses shallow copy instead of deep copy.
+
+        n>1 拆分子请求或 generation config 更新前通常需要克隆，避免多个
+        请求共享并修改同一个参数对象。
+        """
         if self.skip_clone:
             return copy.copy(self)
 
@@ -656,6 +720,11 @@ class SamplingParams(
         structured_outputs_config: StructuredOutputsConfig | None,
         tokenizer: TokenizerLike | None,
     ) -> None:
+        """执行需要模型配置/tokenizer 的上下文相关校验。
+
+        包括 logprobs 上限、logit_bias token、自定义 logits processor、
+        allowed_token_ids、投机解码兼容性和结构化输出配置。
+        """
         self._validate_logprobs(model_config)
         self._validate_logit_bias(model_config)
         self._validate_logits_processors(model_config)
@@ -959,11 +1028,27 @@ class BeamSearchParams(
     # required for @cached_property.
     dict=True,
 ):  # type: ignore[call-arg]
-    """Beam search parameters for text generation."""
+    """Beam search parameters for text generation.
+
+    Beam search 每一步保留 beam_width 个累计得分最高的候选序列，而不是
+    只按概率采样一个 token；length_penalty 用于调节长度对总分的影响。
+    它通常比普通采样更确定，但计算和显存开销随 beam_width 增长。
+    """
 
     beam_width: int
+    """每一步保留的候选序列数量；OpenAI 请求由 n 转换而来。"""
+
     max_tokens: int
+    """每条候选序列最多执行多少个生成 step。"""
+
     ignore_eos: bool = False
+    """是否忽略 EOS，继续扩展尚未结束的候选。"""
+
     temperature: float = 0.0
+    """计算候选 token 对数概率时使用的温度；通常保持 0.0。"""
+
     length_penalty: float = 1.0
+    """候选序列排序时的长度惩罚系数，用于调节长/短输出的偏好。"""
+
     include_stop_str_in_output: bool = False
+    """最终文本是否保留触发停止的字符串。"""

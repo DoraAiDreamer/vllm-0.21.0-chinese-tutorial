@@ -410,7 +410,15 @@ def get_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
 
 @dataclass
 class EngineArgs:
-    """Arguments for vLLM engine."""
+    """Arguments for vLLM engine.
+
+    引擎启动参数的统一声明与 CLI 适配层。字段默认值主要引用 ModelConfig、
+    CacheConfig、ParallelConfig、SchedulerConfig 等配置 dataclass；
+    create_engine_config() 再把这些扁平参数组装、校验为 VllmConfig。
+
+    它本身不创建 EngineCore，也不执行推理；LLM/AsyncLLM 和 API Server
+    都先使用它解析模型、并行、显存、调度、量化等启动选项。
+    """
 
     model: str = ModelConfig.model
     enable_return_routed_experts: bool = ModelConfig.enable_return_routed_experts
@@ -1642,6 +1650,10 @@ class EngineArgs:
         Create the VllmConfig.
 
         NOTE: If VllmConfig is incompatible, we raise an error.
+
+        将 EngineArgs 中的模型、加载、并行、调度、缓存、编译、LoRA、
+        投机解码等字段转换为各子配置，并执行兼容性检查和平台相关修正。
+        返回的 VllmConfig 是创建 Executor、EngineCore 和 Scheduler 的依据。
         """
         current_platform.pre_register_and_update()
 
@@ -2451,7 +2463,10 @@ class EngineArgs:
 
 @dataclass
 class AsyncEngineArgs(EngineArgs):
-    """Arguments for asynchronous vLLM engine."""
+    """Arguments for asynchronous vLLM engine.
+
+    在同步引擎参数基础上增加请求输入日志等 AsyncLLM/API Server 选项。
+    """
 
     enable_log_requests: bool = False
 

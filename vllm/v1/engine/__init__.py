@@ -211,6 +211,7 @@ class EngineCoreOutput(
 
     @property
     def finished(self) -> bool:
+        """是否已产生结束原因；前端据此清理请求并停止输出。"""
         return self.finish_reason is not None
 
 

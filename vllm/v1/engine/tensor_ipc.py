@@ -47,6 +47,9 @@ class TensorIpcSender(OOBTensorConsumer):
 
     Uses a single queue targeting rank 0 (the only rank that consumes
     multimodal tensors during TP>1 / PP>1. Note: DP>1 not supported).
+
+    msgpack 中只携带 tensor_id 等轻量句柄，实际多模态张量通过独立队列传输，
+    避免把大块二进制数据塞进普通 ZMQ 消息。
     """
 
     def __init__(self, queue: TensorIpcQueue):
@@ -115,6 +118,9 @@ class TensorIpcReceiver:
     """Receive-side logic for tensor IPC via torch.multiprocessing.Queue.
 
     Wraps the queue receive logic previously embedded in MsgpackDecoder.
+
+    按 sender/message 缓存提前到达的张量；解码 msgpack 遇到 tensor 句柄时，
+    从队列中取出对应张量，处理消息与张量到达顺序不一致的问题。
     """
 
     def __init__(self, queue: TensorIpcQueue):

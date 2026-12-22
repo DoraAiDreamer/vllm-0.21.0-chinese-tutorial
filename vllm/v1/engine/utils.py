@@ -99,6 +99,9 @@ class CoreEngineProcManager:
     """
     Utility class to handle creation, readiness, and shutdown
     of background processes used by the AsyncLLM and LLMEngine.
+
+    管理本机多个 EngineCore 子进程的创建、就绪等待、存活监控和关闭；
+    每个进程对应一个 DP/引擎 rank，并通过 ZMQ 与前端通信。
     """
 
     def __init__(
@@ -327,6 +330,9 @@ class CoreEngineActorManager:
 
     Different from CoreEngineProcManager, this class manages
     core engines for both local and remote nodes.
+
+    使用 Ray Actor 管理本地和远程 EngineCore，并负责 placement group、
+    节点资源、扩缩容及 Actor 存活监控。
     """
 
     def __init__(
@@ -1000,7 +1006,11 @@ def launch_core_engines(
         Queue | None,
     ]
 ]:
-    """Launch engine and DP coordinator processes as needed."""
+    """Launch engine and DP coordinator processes as needed.
+
+    根据 DP 配置选择本地进程或 Ray Actor 管理方式，并按需启动 DPCoordinator；
+    通过上下文管理器在退出时统一关闭引擎、coordinator 和 tensor IPC 队列。
+    """
 
     parallel_config = vllm_config.parallel_config
     dp_size = parallel_config.data_parallel_size

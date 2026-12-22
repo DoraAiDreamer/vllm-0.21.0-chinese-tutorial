@@ -67,6 +67,8 @@ class CompletionRequest(OpenAIBaseModel):
     user: str | None = None
 
     # --8<-- [start:completion-sampling-params]
+    # vLLM 扩展：启用 beam search 后 n 表示 beam_width；流式请求不支持
+    # stream + use_beam_search 组合。普通路径支持 greedy/random。
     use_beam_search: bool = False
     top_k: int | None = None
     min_p: float | None = None
@@ -204,6 +206,7 @@ class CompletionRequest(OpenAIBaseModel):
         max_tokens: int,
         default_sampling_params: dict | None = None,
     ) -> BeamSearchParams:
+        """转换为 beam search 参数；请求中的 n 在此处表示 beam_width。"""
         if default_sampling_params is None:
             default_sampling_params = {}
         n = self.n if self.n is not None else 1

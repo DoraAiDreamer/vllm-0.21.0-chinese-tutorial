@@ -227,6 +227,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
     user: str | None = None
 
     # --8<-- [start:chat-completion-sampling-params]
+    # vLLM 扩展：为 True 时改走 BeamSearchParams，且 n 作为 beam_width；
+    # 为 False 时走 SamplingParams，由 temperature 决定 greedy/random。
     use_beam_search: bool = False
     top_k: int | None = None
     min_p: float | None = None
@@ -499,6 +501,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
     def to_beam_search_params(
         self, max_tokens: int, default_sampling_params: dict
     ) -> BeamSearchParams:
+        """转换为 beam search 参数；请求中的 n 在此处表示 beam_width。"""
         n = self.n if self.n is not None else 1
         if (temperature := self.temperature) is None:
             temperature = default_sampling_params.get(

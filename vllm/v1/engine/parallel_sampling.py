@@ -15,6 +15,11 @@ class ParentRequest:
 
     Store parent request ID and sampling params.
     Facilitate generating child request sampling params.
+
+    对应 SamplingParams.n > 1：一个父请求拆成 n 个独立子请求。本对象记录
+    尚未完成的子请求、聚合最终 CompletionOutput，并为固定 seed 的每个子
+    请求派生不同 seed；流式模式直接转发子输出，非流式模式等全部完成后
+    按原始 index 汇总。
     """
 
     request_id: str
@@ -88,6 +93,9 @@ class ParentRequest:
 
         Returns:
           (request ID, sampling_params) tuple
+
+        子 request_id 形如 ``{index}_{parent_request_id}``，并加入
+        child_requests 集合，供后续完成判断和输出聚合使用。
         """
         child_req_id = f"{index}_{self.request_id}"
         self.child_requests.add(child_req_id)

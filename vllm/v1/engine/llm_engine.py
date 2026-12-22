@@ -45,7 +45,15 @@ _R = TypeVar("_R", default=Any)
 
 
 class LLMEngine:
-    """Legacy LLMEngine for backwards compatibility."""
+    """Legacy LLMEngine for backwards compatibility.
+
+    V1 同步引擎前端，主要服务离线 LLM：通过 EngineCoreClient 提交请求，
+    调用 step() 拉取 EngineCoreOutputs，再经 OutputProcessor 反分词、
+    计算 logprobs、聚合 n 个候选并返回 RequestOutput/PoolingRequestOutput。
+
+    与 AsyncLLM 的主要区别是：请求由调用方通过 step() 显式驱动，而不是
+    后台 output_handler + 每请求异步队列。
+    """
 
     def __init__(
         self,
@@ -218,6 +226,12 @@ class LLMEngine:
         priority: int = 0,
         prompt_text: str | None = None,
     ) -> str:
+        """处理并提交一个请求，返回内部 request_id。
+
+        与 AsyncLLM.add_request 类似：输入先经 InputProcessor，再注册到
+        OutputProcessor 并发送给 EngineCore；n>1 时拆成多个子请求，由
+        ParentRequest 关联和聚合。本方法不等待生成完成。
+        """
         # Validate the request_id type.
         if not isinstance(request_id, str):
             raise TypeError(f"request_id must be a string, got {type(request_id)}")
@@ -285,6 +299,12 @@ class LLMEngine:
         return req_id
 
     def step(self) -> list[RequestOutput | PoolingRequestOutput]:
+        """推进一次前端输出处理并返回本步产生的请求结果。
+
+        从 EngineCore 拉取一批输出，经 OutputProcessor 完成反分词、
+        logprobs、停止检查和 n 候选聚合；必要时 abort 因 stop string 结束
+        的引擎请求，并记录调度/迭代指标。无输出的 DP dummy batch 单独处理。
+        """
         if self.should_execute_dummy_batch:
             self.should_execute_dummy_batch = False
             self.engine_core.execute_dummy_batch()

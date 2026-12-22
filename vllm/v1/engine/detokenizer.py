@@ -28,6 +28,13 @@ INVALID_PREFIX_ERR_MSG = "Invalid prefix encountered"
 
 
 class IncrementalDetokenizer:
+    """增量反分词器接口。
+
+    EngineCore 每步只返回新 token IDs，前端需要维护已生成 token 和文本，
+    避免每次都对完整序列重新 decode。无 tokenizer（如 skip_tokenizer_init）
+    时使用只记录 token IDs 的基础实现。
+    """
+
     def __init__(self):
         self.token_ids: list[int] = []
 
@@ -51,6 +58,7 @@ class IncrementalDetokenizer:
         tokenizer: TokenizerLike | None,
         request: EngineCoreRequest,
     ) -> "IncrementalDetokenizer":
+        """根据 tokenizer 能力选择 fast/slow 实现；无 tokenizer 时跳过 decode。"""
         assert request.sampling_params is not None
 
         if tokenizer is None:
@@ -66,6 +74,12 @@ class IncrementalDetokenizer:
 
 
 class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
+    """共享的增量 decode 与 stop string 检测逻辑。
+
+    对新 token 逐个 decode，并在流式输出中暂时保留可能组成 stop string
+    的尾部字符；命中停止串时按 include_stop_str_in_output 截断或保留。
+    """
+
     def __init__(self, request: EngineCoreRequest):
         super().__init__()
 

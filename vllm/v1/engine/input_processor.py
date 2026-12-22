@@ -34,6 +34,13 @@ logger = init_logger(__name__)
 
 
 class InputProcessor:
+    """前端输入处理器：把 PromptType/EngineInput 转为 EngineCoreRequest。
+
+    负责参数与模型能力校验、LoRA/DP rank 校验、prompt 长度检查、采样参数
+    默认值与 EOS/tokenizer 更新、多模态特征和 encoder-decoder 输入整理，
+    最后生成可跨进程序列化并由 Scheduler 接收的请求对象。
+    """
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -245,6 +252,12 @@ class InputProcessor:
         data_parallel_rank: int | None = None,
         resumable: bool = False,
     ) -> EngineCoreRequest:
+        """处理一次请求输入并构造 EngineCoreRequest。
+
+        已渲染的 EngineInput 可直接使用；旧的原始 PromptType 会先经过
+        InputPreprocessor。随后校验输入长度/平台约束，克隆并补全采样或
+        pooling 参数，整理多模态特征、trace、LoRA、优先级和 DP rank。
+        """
         self._validate_params(params, supported_tasks)
         self._validate_lora(lora_request)
 

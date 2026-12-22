@@ -93,7 +93,12 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 #        调度+执行(step)、睡眠/唤醒、LoRA/Prefix cache 管理等；是整个推理
 #        引擎的主循环，EngineCoreProc/DPEngineCoreProc 等后台进程版本均继承它。
 class EngineCore:
-    """Inner loop of vLLM's Engine."""
+    """Inner loop of vLLM's Engine.
+
+    引擎后端核心：持有 Scheduler、ModelExecutor、结构化输出管理器和 KV cache
+    配置。step() 完成“调度 -> 模型执行/采样 -> update_from_output”的闭环；
+    不直接处理 HTTP、OpenAI 协议或增量 detokenize。
+    """
 
     def __init__(
         self,
@@ -839,7 +844,11 @@ class EngineShutdownState(IntEnum):
 #        EngineCoreOutputs，在独立进程中跑忙等循环(run_busy_loop)，处理输入输出套接字、
 #        握手(startup_handshake)与关闭流程；单卡/非 DP 的默认引擎进程。
 class EngineCoreProc(EngineCore):
-    """ZMQ-wrapper for running EngineCore in background process."""
+    """ZMQ-wrapper for running EngineCore in background process.
+
+    在 EngineCore 外增加输入/输出队列、ZMQ 收发线程、启动握手、心跳/死亡
+    通知和关闭流程；主循环持续处理客户端消息并调用 step()。
+    """
 
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
     addresses: EngineZmqAddresses
@@ -1659,7 +1668,11 @@ class EngineCoreProc(EngineCore):
 #        仅用于 MoE 模型的多引擎数据并行。
 class DPEngineCoreProc(EngineCoreProc):
     """ZMQ-wrapper for running EngineCore in background process
-    in a data parallel context."""
+    in a data parallel context.
+
+    面向 DP/MoE 的多 EngineCore 协同：维护 request wave、全局是否仍有请求、
+    DP 同步和暂停协议，保证各 rank 的集合通信与执行步调一致。
+    """
 
     def __init__(
         self,

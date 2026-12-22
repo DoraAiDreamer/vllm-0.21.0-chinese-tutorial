@@ -293,14 +293,16 @@ class OpenAIServingChat(OpenAIServing):
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
 
         # 为每个 EngineInput 计算生成长度和采样参数，并向引擎提交异步生成请求。
-        # 普通 chat 请求这里只有一个输入；子请求 ID 用于区分多 prompt 场景。
+        # enumerate 同时给出下标 i（从 0 开始）和当前 engine_input；普通 chat
+        # 请求通常只有一个输入，i 仅在多份输入时用于生成唯一子请求 ID。
         max_model_len = self.model_config.max_model_len
         generators: list[AsyncGenerator[RequestOutput, None]] = []
         for i, engine_input in enumerate(engine_inputs):
+            # prompt token IDs 用于判断对话结束时是否已经处于 reasoning 段。
             prompt_token_ids = self._extract_prompt_components(engine_input).token_ids
 
-            # If we are creating sub requests for multiple prompts, ensure that they
-            # have unique request ids.
+            # 单输入沿用原请求 ID；多输入时添加 _0、_1 等后缀，避免
+            # EngineCore、日志和输出队列中的 request_id 冲突。
             sub_request_id = (
                 request_id if len(engine_inputs) == 1 else f"{request_id}_{i}"
             )
@@ -317,6 +319,8 @@ class OpenAIServingChat(OpenAIServing):
                 truncate_prompt_tokens=request.truncate_prompt_tokens,
             )
 
+            # use_beam_search=True 时 n 转为 beam_width；否则构造
+            # SamplingParams，temperature≈0 为 greedy，>0 为随机采样。
             sampling_params: SamplingParams | BeamSearchParams
             if request.use_beam_search:
                 sampling_params = request.to_beam_search_params(
@@ -328,6 +332,8 @@ class OpenAIServingChat(OpenAIServing):
                     self.default_sampling_params,
                 )
 
+            # 仅在启用 --enable-log-requests 时记录 prompt/token 和采样参数；
+            # 未启用 request_logger 时 _log_inputs() 会直接返回。
             self._log_inputs(
                 sub_request_id,
                 engine_input,
@@ -335,6 +341,7 @@ class OpenAIServingChat(OpenAIServing):
                 lora_request=lora_request,
             )
 
+            # 提取 W3C trace headers 传给引擎；未启用 tracing 时不会继续传播。
             trace_headers = (
                 None
                 if raw_request is None
@@ -342,6 +349,8 @@ class OpenAIServingChat(OpenAIServing):
             )
 
             if isinstance(sampling_params, BeamSearchParams):
+                # Beam search 由 serving 层基于 engine_client.generate()
+                # 逐轮扩展候选序列，返回聚合后的 RequestOutput 异步流。
                 generator = self.beam_search(
                     prompt=engine_input,
                     request_id=sub_request_id,
@@ -350,6 +359,9 @@ class OpenAIServingChat(OpenAIServing):
                     trace_headers=trace_headers,
                 )
             else:
+                # reasoning_ended 告诉引擎当前 prompt 是否已经结束思考段：
+                # True 表示无需再等待 reasoning 内容，None 表示未启用该判断。
+                # 这会影响结构化输出/工具调用 grammar 的起始约束。
                 if not request.include_reasoning:
                     reasoning_ended = True
                 elif request._grammar_from_tool_parser:
@@ -382,8 +394,12 @@ class OpenAIServingChat(OpenAIServing):
                     else None,
                 )
 
+            # 保存当前 engine_input 对应的输出流；此时只是创建生成器，
+            # 还没有消费引擎 token 或生成最终 HTTP 响应。
             generators.append(generator)
 
+        # 单对话 Chat Completion 路径要求恰好一个输入/输出流；多对话批量
+        # 请求由 OpenAIServingChatBatch 的独立流程处理。
         assert len(generators) == 1
         (result_generator,) = generators
 

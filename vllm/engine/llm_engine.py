@@ -4,4 +4,7 @@
 from vllm.v1.engine.llm_engine import LLMEngine as V1LLMEngine
 
 LLMEngine = V1LLMEngine  # type: ignore
-"""The `LLMEngine` class is an alias of [vllm.v1.engine.llm_engine.LLMEngine][]."""
+"""The `LLMEngine` class is an alias of [vllm.v1.engine.llm_engine.LLMEngine][].
+
+保留旧导入路径；当前实际使用的是 V1 同步 LLMEngine。
+"""

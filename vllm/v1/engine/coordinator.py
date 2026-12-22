@@ -54,6 +54,10 @@ class DPCoordinator:
     Note that when deployed in External LB mode, no stats will be published by
     the engines and thus updates will only be sent to front-ends when the
     request wave / running state changes.
+
+    中文概括：DPCoordinator 是 DP>1 时的独立协调进程。它汇总各 EngineCore
+    的 waiting/running 负载并发布给前端用于选路，同时在引擎组空闲、新请求
+    到达或 wave 过期时同步唤醒各引擎，使 DP attention/集合通信保持步调一致。
     """
 
     def _wait_for_zmq_addrs(self, zmq_addr_pipe) -> tuple[str, str, str]:

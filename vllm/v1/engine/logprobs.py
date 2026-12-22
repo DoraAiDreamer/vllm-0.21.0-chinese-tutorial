@@ -28,6 +28,13 @@ NONES = itertools.repeat(None)
 
 @dataclass
 class LogprobsProcessor:
+    """单个请求的 logprobs 累积器。
+
+    将 EngineCore 返回的 token/logprob/rank 增量整理为 OpenAI/LLM 输出使用
+    的 sample logprobs、prompt logprobs 和累计对数概率；是否创建由
+    SamplingParams.logprobs 与 prompt_logprobs 决定。
+    """
+
     # Tokenizer for this request,
     # None if detokenization is disabled.
     tokenizer: TokenizerLike | None
